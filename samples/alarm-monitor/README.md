@@ -66,7 +66,7 @@ The module stops at start, naming the secret, when it is missing, unreadable or 
 
 ## Build
 
-From the repository root (the image is linux/amd64, runs as uid 10001 and works on a read-only
+From the repository root (the image supports `linux/amd64` and `linux/arm64`, runs as uid 10001 and works on a read-only
 root file system):
 
 ```sh
