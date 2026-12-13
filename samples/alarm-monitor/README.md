@@ -77,7 +77,7 @@ In this repository the sample builds against the SDK next to it (a path dependen
 module, depend on the release:
 
 ```toml
-superset-module-sdk = { git = "https://github.com/Newboot-io/superset-module-sdk-rs", tag = "v0.1.0" }
+superset-module-sdk = { git = "https://github.com/Newboot-io/superset-module-sdk-rs", tag = "v0.2.0" }
 ```
 
 ## Test
