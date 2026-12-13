@@ -1,8 +1,8 @@
 //! The one error type of the SDK.
 use std::fmt;
 
-/// Why an operation failed, the base error of the SDK: a config, secret, twin or telemetry error
-/// (the same set as the TypeScript and Python SDKs), or use after close. Messages never quote a secret's value or a file's contents.
+/// Why an operation failed, the base error of the SDK: a config, secret, twin, telemetry or file
+/// error, or use after close. Messages never quote a secret's value or a file's contents.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -21,6 +21,9 @@ pub enum Error {
     Twin(TwinError),
     /// A reading breaks the payload rules; the message names the field, never its value.
     Telemetry(&'static str),
+    /// A file breaks the publication rules or is larger than the broker accepts; the message
+    /// names the rule, never the file's contents.
+    File(&'static str),
     /// [`connect`](crate::ModuleClient::connect) was called after
     /// [`close`](crate::ModuleClient::close): create a new client.
     Closed,
@@ -77,6 +80,7 @@ impl fmt::Display for Error {
             Self::Secret { name, reason } => write!(f, "secret {name} {reason}"),
             Self::Twin(error) => write!(f, "{error}"),
             Self::Telemetry(why) => write!(f, "telemetry: {why}"),
+            Self::File(why) => write!(f, "file: {why}"),
             Self::Closed => f.write_str("the client was closed: create a new one"),
         }
     }
@@ -118,6 +122,7 @@ mod tests {
                 "secret api-key is not declared",
             ),
             (Error::Telemetry("bad"), "telemetry: bad"),
+            (Error::File("bad"), "file: bad"),
             (Error::Closed, "the client was closed: create a new one"),
         ];
         for (error, shown) in cases {

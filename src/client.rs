@@ -4,19 +4,25 @@ use crate::command::{
 };
 use crate::config::{ModuleConfig, Mqtt, Target};
 use crate::error::{Error, Result};
+use crate::files::{self, FileOutcome, FileReceipt, OutputFile, MAX_FILES_IN_FLIGHT};
 use crate::flow::{self, FlowOperation};
+use crate::frames::{parse_frame, Frame};
 use crate::secrets;
 use crate::telemetry::{now_ms, parse_input, InputTelemetry, Telemetry};
 use crate::twin::{fetch_twin, ModuleTwin};
-use rumqttc::v5::mqttbytes::v5::{Filter, Packet, Publish, RetainForwardRule, SubscribeReasonCode};
+use rumqttc::v5::mqttbytes::v5::{
+    Filter, Packet, PubAckReason, Publish, PublishProperties, RetainForwardRule,
+    SubscribeReasonCode,
+};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, Event, EventLoop, MqttOptions};
 use rumqttc::{Outgoing, TlsConfiguration, Transport};
+use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 
 /// Pause before reconnecting after the connection drops or the certificates cannot be read.
@@ -30,9 +36,11 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(2);
 const REQUEST_QUEUE: usize = 64;
 
 type TelemetryHandler = Arc<dyn Fn(&InputTelemetry) + Send + Sync>;
+type FrameHandler = Arc<dyn Fn(&Frame) + Send + Sync>;
 type TwinHandler = Arc<dyn Fn(&ModuleTwin) + Send + Sync>;
 
-/// A module's client: its module twin, its secrets, and its telemetry over MQTT.
+/// A module's client: its module twin, its secrets, its telemetry, the image frames it receives
+/// and the files it publishes, over MQTT.
 ///
 /// Cheap to clone; every clone shares one connection.
 #[derive(Clone)]
@@ -41,15 +49,21 @@ pub struct ModuleClient {
 }
 
 struct Inner {
+    /// The maximum packet size the broker announced in its last CONNACK, 0 when it announced
+    /// none.
+    broker_max_packet: AtomicU32,
     /// Set by `close()`: the client cannot connect again.
     closed: AtomicBool,
     config: ModuleConfig,
     /// What `metrics()` renders: `receive`, `process`, `enqueue`, and the connection, which is
     /// also the readiness (`set_connected`): `/metrics` and `is_connected()` never disagree.
     flow: flow::Flow,
+    /// The files handed to the MQTT client and not yet answered by the broker.
+    files: Mutex<FileTracker>,
     /// The last twin fetched, by `get_twin` or a reload: it names the variables sent.
     last_twin: Mutex<Option<ModuleTwin>>,
     mqtt: Mutex<Option<AsyncClient>>,
+    on_frame: RwLock<Vec<FrameHandler>>,
     on_telemetry: RwLock<Vec<TelemetryHandler>>,
     on_twin_change: RwLock<Vec<TwinHandler>>,
     reloading: tokio::sync::Mutex<()>,
@@ -71,11 +85,14 @@ impl ModuleClient {
     pub fn new(config: ModuleConfig) -> Self {
         Self {
             inner: Arc::new(Inner {
+                broker_max_packet: AtomicU32::new(0),
                 closed: AtomicBool::new(false),
                 config,
                 flow: flow::Flow::new(),
+                files: Mutex::new(FileTracker::default()),
                 last_twin: Mutex::new(None),
                 mqtt: Mutex::new(None),
+                on_frame: RwLock::new(Vec::new()),
                 on_telemetry: RwLock::new(Vec::new()),
                 on_twin_change: RwLock::new(Vec::new()),
                 reloading: tokio::sync::Mutex::new(()),
@@ -134,6 +151,16 @@ impl ModuleClient {
             .write()
             .unwrap()
             .push(Arc::new(handler));
+    }
+
+    /// Adds a handler for every valid image frame from a module that forwards its frames to
+    /// this one (`configuration.frameInputs`, subscribed at QoS 0). Handlers run in the order
+    /// they were added, on the connection's task: hand long work, such as inference, to another
+    /// task. [`Frame::data`] is cheap to clone. A handler that panics is reported on stderr as
+    /// "panicked" only, and the next one runs. See [`parse_frame`] for the frames dropped
+    /// before any handler sees them.
+    pub fn on_frame(&self, handler: impl Fn(&Frame) + Send + Sync + 'static) {
+        self.inner.on_frame.write().unwrap().push(Arc::new(handler));
     }
 
     /// Adds a handler for the new twin after each successful `reload`, called in the order they
@@ -200,14 +227,43 @@ impl ModuleClient {
         Ok(sent)
     }
 
+    /// Publishes one file on `output/files/<tenant>/<node>/<module>/<path>`, QoS 1, not retained,
+    /// for the cluster's Azure Blob sinks and routes: the broker uploads it as one object, with
+    /// its user properties as `mqtt_<name>` metadata. Files never leave the cluster over MQTT.
+    ///
+    /// Returns `Ok(Some(receipt))` when the file was handed to the connected client: the
+    /// receipt resolves to the broker's answer. Returns `Ok(None)` when the client is not
+    /// connected and subscribed (nothing is queued while disconnected),
+    /// [`MAX_FILES_IN_FLIGHT`] files still wait for the broker's answer, or the client's local
+    /// request queue is full. Either is one `enqueue` in [`metrics`](Self::metrics), a success
+    /// for `Some` only.
+    ///
+    /// Errors: [`Error::File`] naming the rule the file breaks (see [`OutputFile`]), or a file
+    /// whose packet is larger than 2 MiB or than the broker's announced maximum. No `enqueue`
+    /// is recorded.
+    pub fn send_file(&self, file: OutputFile) -> Result<Option<FileReceipt>> {
+        if let Some(why) = file.invalid() {
+            return Err(Error::File(why));
+        }
+        let topic = self.inner.config.target.file_topic(&file.path);
+        if files::packet_bytes(&topic, &file) > self.inner.max_outgoing_packet() {
+            return Err(Error::File("file is larger than the broker accepts"));
+        }
+        let receipt = self.inner.publish_file(topic, file);
+        self.inner
+            .flow
+            .record(FlowOperation::Enqueue, receipt.is_some());
+        Ok(receipt)
+    }
+
     /// The module's flow observations in the Prometheus text format, for the Newboot console's
     /// data-flow view: serve them on `GET /metrics` (port 8080) with
     /// [`METRICS_CONTENT_TYPE`](crate::METRICS_CONTENT_TYPE). These are the 17 series of the
     /// common module flow contract: the MQTT connection (`-1` until first observed), and per
     /// operation its success and error counts and its last success and last error. The client
-    /// records `receive` (a message from a linked module), `process` (it was decoded and every
-    /// handler returned, or not), `enqueue` ([`send_telemetry`](Self::send_telemetry)) and the
-    /// connection; commands and reloads are not counted. Counters restart from zero with the
+    /// records `receive` (a message from a linked module or a frame), `process` (it was decoded and every
+    /// handler returned, or not), `enqueue` ([`send_telemetry`](Self::send_telemetry) and
+    /// [`send_file`](Self::send_file)) and the connection; commands and reloads are not counted. Counters restart from zero with the
     /// process.
     pub fn metrics(&self) -> String {
         self.inner.flow.render()
@@ -228,6 +284,7 @@ impl ModuleClient {
         if let Some(client) = self.inner.mqtt.lock().unwrap().take() {
             let _ = client.try_disconnect();
         }
+        self.inner.files.lock().unwrap().clear();
         let task = self.inner.task.lock().unwrap().take();
         if let Some(mut task) = task {
             if tokio::time::timeout(CLOSE_WITHIN, &mut task).await.is_err() {
@@ -285,6 +342,43 @@ impl Inner {
         })
     }
 
+    /// What a packet may weigh: 2 MiB, or less when the broker announced less.
+    fn max_outgoing_packet(&self) -> usize {
+        match self.broker_max_packet.load(Ordering::Acquire) {
+            0 => files::MAX_FILE_PACKET_BYTES,
+            announced => files::MAX_FILE_PACKET_BYTES.min(announced as usize),
+        }
+    }
+
+    /// Hands a file to the client at QoS 1, while connected and under
+    /// [`MAX_FILES_IN_FLIGHT`]. The tracker stays locked until the file is recorded, so the
+    /// order of the files it holds is the order the client writes them in.
+    fn publish_file(&self, topic: String, file: OutputFile) -> Option<FileReceipt> {
+        if !self.flow.is_connected() {
+            return None;
+        }
+        let mut files = self.files.lock().unwrap();
+        if files.in_flight() >= MAX_FILES_IN_FLIGHT {
+            return None;
+        }
+        let properties = PublishProperties {
+            content_type: Some(file.content_type),
+            user_properties: file.properties,
+            ..PublishProperties::default()
+        };
+        let handed = self.mqtt.lock().unwrap().as_ref().is_some_and(|client| {
+            client
+                .try_publish_with_properties(topic, QoS::AtLeastOnce, false, file.data, properties)
+                .is_ok()
+        });
+        if !handed {
+            return None;
+        }
+        let (answer, receipt) = oneshot::channel();
+        files.handed(answer);
+        Some(FileReceipt::new(receipt))
+    }
+
     /// Answers a command while connected and before it expires; otherwise nothing is sent.
     fn reply(&self, command: &Command, answer: serde_json::Value) -> bool {
         command
@@ -306,6 +400,20 @@ impl Inner {
         handled
     }
 
+    /// Every frame handler, in order; a panicking one is reported and skipped. False when one
+    /// panicked.
+    fn deliver_frame(&self, frame: &Frame) -> bool {
+        let handlers = self.on_frame.read().unwrap().clone();
+        let mut handled = true;
+        for handler in handlers {
+            if catch_unwind(AssertUnwindSafe(|| handler(frame))).is_err() {
+                eprintln!("frame handler panicked");
+                handled = false;
+            }
+        }
+        handled
+    }
+
     /// Every twin-change handler, in order; false as soon as one panics.
     fn twin_changed(&self, twin: &ModuleTwin) -> bool {
         let handlers = self.on_twin_change.read().unwrap().clone();
@@ -320,13 +428,20 @@ impl Inner {
         // A Superset broker sends stored messages with the retain flag set, and they are dropped;
         // live ones arrive with the flag cleared. On other brokers these options skip stored
         // messages.
-        let filters = topics.map(|path| Filter {
-            path,
-            preserve_retain: true,
-            qos: QoS::AtLeastOnce,
-            retain_forward_rule: RetainForwardRule::Never,
-            ..Default::default()
-        });
+        let filter = |qos: QoS| {
+            move |path: String| Filter {
+                path,
+                preserve_retain: true,
+                qos,
+                retain_forward_rule: RetainForwardRule::Never,
+                ..Default::default()
+            }
+        };
+        // Frames are sent at QoS 0 and dropped under load rather than queued: received so too.
+        let frames = self.config.configuration.frame_inputs.iter().cloned();
+        let filters = topics
+            .map(filter(QoS::AtLeastOnce))
+            .chain(frames.map(filter(QoS::AtMostOnce)));
         if let Some(client) = self.mqtt.lock().unwrap().as_ref() {
             let _ = client.try_subscribe_many(filters);
         }
@@ -336,6 +451,16 @@ impl Inner {
         let Ok(topic) = std::str::from_utf8(&message.topic) else {
             return;
         };
+        if self
+            .config
+            .configuration
+            .frame_inputs
+            .iter()
+            .any(|input| input == topic)
+        {
+            self.receive_frame(topic, &message);
+            return;
+        }
         let command = match route(
             &self.config,
             topic,
@@ -379,6 +504,34 @@ impl Inner {
             };
             inner.reply(&command, answer);
         });
+    }
+
+    /// One `receive` and one `process` per frame, retained ones excepted: a stored frame is
+    /// dropped on purpose.
+    fn receive_frame(&self, topic: &str, message: &Publish) {
+        if message.retain {
+            return;
+        }
+        self.flow.record(FlowOperation::Receive, true);
+        let (content_type, user_properties) =
+            message
+                .properties
+                .as_ref()
+                .map_or((None, &[][..]), |properties| {
+                    (
+                        properties.content_type.as_deref(),
+                        properties.user_properties.as_slice(),
+                    )
+                });
+        let frame = parse_frame(
+            topic,
+            message.payload.clone(),
+            false,
+            content_type,
+            user_properties,
+        );
+        let processed = frame.is_some_and(|frame| self.deliver_frame(&frame));
+        self.flow.record(FlowOperation::Process, processed);
     }
 
     /// Waits before the next attempt; false when the client closed meanwhile.
@@ -485,7 +638,23 @@ enum Flow {
 
 fn handle(inner: &Arc<Inner>, event: Event) -> Flow {
     match event {
-        Event::Incoming(Packet::ConnAck(..)) => inner.subscribe(),
+        Event::Incoming(Packet::ConnAck(ack)) => {
+            if !ack.session_present {
+                inner.files.lock().unwrap().clear();
+            }
+            let announced = ack
+                .properties
+                .and_then(|properties| properties.max_packet_size)
+                .unwrap_or(0);
+            inner.broker_max_packet.store(announced, Ordering::Release);
+            inner.subscribe();
+        }
+        Event::Outgoing(Outgoing::Publish(pkid)) => inner.files.lock().unwrap().written(pkid),
+        Event::Incoming(Packet::PubAck(ack)) => inner
+            .files
+            .lock()
+            .unwrap()
+            .acknowledged(ack.pkid, &ack.reason),
         Event::Incoming(Packet::SubAck(ack)) => {
             let granted = ack
                 .return_codes
@@ -511,6 +680,46 @@ fn handle(inner: &Arc<Inner>, event: Event) -> Flow {
         _ => {}
     }
     Flow::Next
+}
+
+/// The files handed to the MQTT client and not yet answered. Files are the client's only QoS 1
+/// publications, so a non-zero packet id written is the oldest file not yet written. A file
+/// leaves the tracker when the broker answers it, or when the MQTT client drops it: on a new
+/// session, which every connection starts, and on close.
+#[derive(Default)]
+struct FileTracker {
+    unwritten: VecDeque<oneshot::Sender<FileOutcome>>,
+    written: HashMap<u16, oneshot::Sender<FileOutcome>>,
+}
+
+impl FileTracker {
+    fn in_flight(&self) -> usize {
+        self.unwritten.len() + self.written.len()
+    }
+
+    fn handed(&mut self, answer: oneshot::Sender<FileOutcome>) {
+        self.unwritten.push_back(answer);
+    }
+
+    fn written(&mut self, pkid: u16) {
+        if pkid == 0 || self.written.contains_key(&pkid) {
+            return;
+        }
+        if let Some(answer) = self.unwritten.pop_front() {
+            self.written.insert(pkid, answer);
+        }
+    }
+
+    fn acknowledged(&mut self, pkid: u16, reason: &PubAckReason) {
+        if let Some(answer) = self.written.remove(&pkid) {
+            let _ = answer.send(FileOutcome::of(reason));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.unwritten.clear();
+        self.written.clear();
+    }
 }
 
 /// Not ready once the connection's task ends, however it ends (aborted, or a panic included).
@@ -893,5 +1102,53 @@ mod tests {
             Route::Ignore
         );
         assert_eq!(route(&config, &topic, &body, true, NOW), Route::Ignore);
+    }
+
+    fn tracked(tracker: &mut FileTracker) -> oneshot::Receiver<FileOutcome> {
+        let (answer, receipt) = oneshot::channel();
+        tracker.handed(answer);
+        receipt
+    }
+
+    #[test]
+    fn files_are_matched_to_their_packet_ids_in_the_order_written() {
+        let mut tracker = FileTracker::default();
+        let mut first = tracked(&mut tracker);
+        let mut second = tracked(&mut tracker);
+        tracker.written(0);
+        tracker.written(7);
+        tracker.written(7);
+        tracker.written(8);
+        assert_eq!(tracker.in_flight(), 2);
+        tracker.acknowledged(8, &PubAckReason::NotAuthorized);
+        tracker.acknowledged(9, &PubAckReason::Success);
+        assert_eq!(
+            second.try_recv(),
+            Ok(FileOutcome::Refused(
+                crate::files::FileRefusal::NotAuthorized
+            ))
+        );
+        assert!(first.try_recv().is_err());
+        tracker.acknowledged(7, &PubAckReason::Success);
+        assert_eq!(first.try_recv(), Ok(FileOutcome::Accepted));
+        assert_eq!(tracker.in_flight(), 0);
+    }
+
+    #[test]
+    fn closing_drops_every_file_still_waiting() {
+        let mut tracker = FileTracker::default();
+        let mut written = tracked(&mut tracker);
+        tracker.written(3);
+        let mut unwritten = tracked(&mut tracker);
+        tracker.clear();
+        assert_eq!(tracker.in_flight(), 0);
+        assert!(matches!(
+            written.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            unwritten.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 }

@@ -1,7 +1,9 @@
 //! Write a module for a Newboot Superset.
 //!
 //! A module reads its module twin, its secrets, sends telemetry on its own topic and receives
-//! telemetry from the modules its Superset links to it. [`ModuleClient`] does all of it from the
+//! telemetry from the modules its Superset links to it. It can also receive the image
+//! [frames] of the modules that forward them to it, and publish [files] for the cluster's
+//! Azure Blob sinks. [`ModuleClient`] does all of it from the
 //! `module.json` the Superset mounts:
 //!
 //! ```no_run
@@ -35,7 +37,9 @@ mod client;
 pub mod command;
 pub mod config;
 mod error;
+pub mod files;
 pub mod flow;
+pub mod frames;
 pub mod secrets;
 pub mod telemetry;
 pub mod topics;
@@ -44,7 +48,9 @@ pub mod twin;
 pub use client::{ModuleClient, MAX_PACKET_BYTES, RECONNECT_AFTER};
 pub use config::ModuleConfig;
 pub use error::{Error, Result, SecretError, TwinError};
+pub use files::{FileOutcome, FileReceipt, FileRefusal, OutputFile, MAX_FILES_IN_FLIGHT};
 pub use flow::{Flow, FlowOperation, METRICS_CONTENT_TYPE};
+pub use frames::Frame;
 pub use telemetry::{InputTelemetry, Telemetry};
 pub use twin::ModuleTwin;
 

@@ -291,3 +291,147 @@ pub async fn accept_and_subscribe(
     stream.write_all(&suback(&subscribe)).await.unwrap();
     stream
 }
+
+/// An MQTT 5 UTF-8 string: its length, then its bytes.
+pub fn mqtt_string(value: &str) -> Vec<u8> {
+    let mut bytes = (value.len() as u16).to_be_bytes().to_vec();
+    bytes.extend_from_slice(value.as_bytes());
+    bytes
+}
+
+/// A PUBLISH at QoS 0 with a content type (0x03) and user properties (0x26).
+pub fn publish_with_properties(
+    topic: &str,
+    payload: &[u8],
+    retain: bool,
+    content_type: Option<&str>,
+    user_properties: &[(&str, &str)],
+) -> Vec<u8> {
+    let mut properties = Vec::new();
+    if let Some(content_type) = content_type {
+        properties.push(0x03);
+        properties.extend(mqtt_string(content_type));
+    }
+    for (name, value) in user_properties {
+        properties.push(0x26);
+        properties.extend(mqtt_string(name));
+        properties.extend(mqtt_string(value));
+    }
+    let mut body = mqtt_string(topic);
+    body.extend(encode_varint(properties.len()));
+    body.extend(properties);
+    body.extend_from_slice(payload);
+    let mut packet = vec![0x30 | u8::from(retain)];
+    packet.extend(encode_varint(body.len()));
+    packet.extend(body);
+    packet
+}
+
+/// A CONNACK announcing a maximum packet size (0x27).
+pub fn connack_with_max_packet(bytes: u32) -> Vec<u8> {
+    let mut packet = vec![0x20, 0x08, 0x00, 0x00, 0x05, 0x27];
+    packet.extend(bytes.to_be_bytes());
+    packet
+}
+
+/// A PUBACK with a reason code and no properties.
+pub fn puback(pkid: u16, reason: u8) -> Vec<u8> {
+    let [high, low] = pkid.to_be_bytes();
+    vec![0x40, 0x04, high, low, reason, 0x00]
+}
+
+/// A QoS 1 PUBLISH the client sent, decoded.
+#[derive(Debug)]
+pub struct ClientPublish {
+    pub header: u8,
+    pub topic: String,
+    pub pkid: u16,
+    pub content_type: Option<String>,
+    pub user_properties: Vec<(String, String)>,
+    pub payload: Vec<u8>,
+}
+
+fn read_string(body: &[u8], at: &mut usize) -> String {
+    let length = usize::from(u16::from_be_bytes([body[*at], body[*at + 1]]));
+    let value = String::from_utf8(body[*at + 2..*at + 2 + length].to_vec()).unwrap();
+    *at += 2 + length;
+    value
+}
+
+/// Decodes a QoS 1 PUBLISH body: topic, packet id, properties, payload.
+pub fn decode_qos1_publish(header: u8, body: &[u8]) -> ClientPublish {
+    let mut at = 0;
+    let topic = read_string(body, &mut at);
+    let pkid = u16::from_be_bytes([body[at], body[at + 1]]);
+    at += 2;
+    let (length, used) = varint(&body[at..]);
+    at += used;
+    let end = at + length;
+    let (mut content_type, mut user_properties) = (None, Vec::new());
+    while at < end {
+        let id = body[at];
+        at += 1;
+        match id {
+            0x01 => at += 1,
+            0x02 => at += 4,
+            0x03 => content_type = Some(read_string(body, &mut at)),
+            0x08 => {
+                read_string(body, &mut at);
+            }
+            0x09 => {
+                let length = usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
+                at += 2 + length;
+            }
+            0x0b => at += varint(&body[at..]).1,
+            0x23 => at += 2,
+            0x26 => {
+                let name = read_string(body, &mut at);
+                let value = read_string(body, &mut at);
+                user_properties.push((name, value));
+            }
+            other => panic!("unexpected PUBLISH property {other:#x}"),
+        }
+    }
+    ClientPublish {
+        header,
+        topic,
+        pkid,
+        content_type,
+        user_properties,
+        payload: body[end..].to_vec(),
+    }
+}
+
+/// Like [`accept_and_subscribe`], with the CONNACK given. Returns the SUBSCRIBE body too.
+pub async fn accept_with(
+    acceptor: &TlsAcceptor,
+    listener: &TcpListener,
+    connack: &[u8],
+) -> (TlsStream<TcpStream>, Vec<u8>) {
+    let accept = async {
+        acceptor
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap()
+    };
+    let mut stream = tokio::time::timeout(STEP, accept).await.unwrap();
+    assert_eq!(read_packet(&mut stream).await.0, CONNECT);
+    stream.write_all(connack).await.unwrap();
+    let (kind, subscribe) = read_packet(&mut stream).await;
+    assert_eq!(kind, SUBSCRIBE);
+    stream.write_all(&suback(&subscribe)).await.unwrap();
+    (stream, subscribe)
+}
+
+/// The filters of a SUBSCRIBE body with their options byte.
+pub fn subscribe_filters(subscribe: &[u8]) -> Vec<(String, u8)> {
+    let (properties, used) = varint(&subscribe[2..]);
+    let mut at = 2 + used + properties;
+    let mut filters = Vec::new();
+    while at < subscribe.len() {
+        let filter = read_string(subscribe, &mut at);
+        filters.push((filter, subscribe[at]));
+        at += 1;
+    }
+    filters
+}

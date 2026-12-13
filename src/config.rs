@@ -42,6 +42,10 @@ pub struct Configuration {
     /// Telemetry topics of the modules the Superset links to this one.
     #[serde(default)]
     pub inputs: Vec<String>,
+    /// Frame topics of the modules that forward their image frames to this one, each exactly
+    /// `output/frames/<this module's tenant>/<node>/<module>`, once each.
+    #[serde(default)]
+    pub frame_inputs: Vec<String>,
     /// One file per secret, `<name>.json`, each holding the value as a JSON string.
     #[serde(default)]
     pub secret_files: Vec<String>,
@@ -114,8 +118,13 @@ impl ModuleConfig {
             Some(other) => return Err(Error::UnsupportedMode(other.to_string())),
             None => return Err(Error::UnsupportedMode("no mode".into())),
         }
-        let config: Self = serde_json::from_value(raw).map_err(not_config)?;
+        let mut config: Self = serde_json::from_value(raw).map_err(not_config)?;
         config.validate()?;
+        let mut seen = std::collections::HashSet::new();
+        config
+            .configuration
+            .frame_inputs
+            .retain(|topic| seen.insert(topic.clone()));
         Ok(config)
     }
 
@@ -163,6 +172,7 @@ impl ModuleConfig {
                 "configuration.inputs holds {input:?}, not a topic"
             )));
         }
+        self.validate_frame_inputs()?;
         if let Some(file) = self
             .configuration
             .secret_files
@@ -176,6 +186,30 @@ impl ModuleConfig {
         if let Some(twin) = &self.twin {
             if !twin.endpoint.starts_with("https://") {
                 return Err(Error::Config("twin.endpoint is not https".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Frame inputs as the deploy renders them: `output/frames/<this tenant>/<node>/<module>`,
+    /// never this module's own frame topic (it would receive its own frames).
+    fn validate_frame_inputs(&self) -> Result<()> {
+        let own = self.target.frame_topic();
+        for topic in &self.configuration.frame_inputs {
+            if *topic == own {
+                return Err(Error::Config(
+                    "configuration.frameInputs must not hold this module's own frame topic".into(),
+                ));
+            }
+            let levels: Vec<&str> = topic.split('/').collect();
+            let rendered = levels.len() == 5
+                && levels[..3] == ["output", "frames", self.target.tenant_config_id.as_str()]
+                && levels[3..].iter().all(|level| valid_segment(level));
+            if !rendered {
+                return Err(Error::Config(
+                    "configuration.frameInputs entries must be output/frames/<tenant>/<node>/<module>"
+                        .into(),
+                ));
             }
         }
         Ok(())
@@ -404,6 +438,41 @@ mod tests {
         let mut value = sample();
         value["configuration"]["secretFiles"] = json!([""]);
         assert!(matches!(parse(&value), Err(Error::Config(_))));
+    }
+
+    #[test]
+    fn reads_frame_inputs_once_each() {
+        let mut value = sample();
+        let camera = "output/frames/tenant-a/node-b/camera";
+        value["configuration"]["frameInputs"] = json!([camera, camera]);
+        let config = parse(&value).unwrap();
+        assert_eq!(config.configuration.frame_inputs, [camera]);
+        assert!(parse(&sample())
+            .unwrap()
+            .configuration
+            .frame_inputs
+            .is_empty());
+    }
+
+    #[test]
+    fn refuses_frame_inputs_the_deploy_never_renders() {
+        for bad in [
+            "output/frames/tenant-a/node-a/my-module",
+            "output/frames/tenant-b/node-b/camera",
+            "output/telemetry/tenant-a/node-b/camera",
+            "output/frames/tenant-a/node-b",
+            "output/frames/tenant-a/node-b/camera/extra",
+            "output/frames/tenant-a/+/camera",
+            "output/frames/tenant-a//camera",
+        ] {
+            let mut value = sample();
+            value["configuration"]["frameInputs"] = json!([bad]);
+            let error = parse(&value).unwrap_err();
+            assert!(
+                error.to_string().contains("configuration.frameInputs"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]
