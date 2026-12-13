@@ -34,7 +34,7 @@ From GitHub for now (crates.io later), at the release tag:
 
 ```toml
 [dependencies]
-superset-module-sdk = { git = "https://github.com/Newboot-io/superset-module-sdk-rs", tag = "v0.1.0" }
+superset-module-sdk = { git = "https://github.com/Newboot-io/superset-module-sdk-rs", tag = "v0.2.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 ```
 
@@ -392,9 +392,9 @@ the task; such a handler finishes in the background. `is_connected()` is false a
 
 ## Compatibility
 
-| SDK   | `mqtt.mode`  | MQTT | Rust  |
-|-------|--------------|------|-------|
-| 0.1.x | `mutual-tls` | 5    | 1.85+ |
+| SDK          | `mqtt.mode`  | MQTT | Rust  |
+|--------------|--------------|------|-------|
+| 0.1.x, 0.2.x | `mutual-tls` | 5    | 1.85+ |
 
 Any other `mqtt.mode` is refused by `from_env()` with `Error::UnsupportedMode`.
 
