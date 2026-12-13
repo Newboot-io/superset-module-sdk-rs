@@ -26,6 +26,28 @@ impl Target {
         format!("output/telemetry/{tenant_config_id}/{node_id}/{module_id}/v")
     }
 
+    /// Where this module publishes its image frames.
+    pub fn frame_topic(&self) -> String {
+        let Self {
+            module_id,
+            node_id,
+            tenant_config_id,
+            ..
+        } = self;
+        format!("output/frames/{tenant_config_id}/{node_id}/{module_id}")
+    }
+
+    /// Where this module publishes the file at `path`, a `/`-separated path of topic levels.
+    pub fn file_topic(&self, path: &str) -> String {
+        let Self {
+            module_id,
+            node_id,
+            tenant_config_id,
+            ..
+        } = self;
+        format!("output/files/{tenant_config_id}/{node_id}/{module_id}/{path}")
+    }
+
     /// The prefix of this module's commands: `<prefix>/<delivery>/<command>`.
     pub fn command_topic(&self) -> String {
         let Self {
@@ -86,6 +108,14 @@ pub(crate) mod tests {
         assert_eq!(
             target.telemetry_topic(),
             "output/telemetry/tenant-a/node-a/my-module/v"
+        );
+        assert_eq!(
+            target.frame_topic(),
+            "output/frames/tenant-a/node-a/my-module"
+        );
+        assert_eq!(
+            target.file_topic("cam/1/image.jpg"),
+            "output/files/tenant-a/node-a/my-module/cam/1/image.jpg"
         );
         assert_eq!(
             target.command_filter(),

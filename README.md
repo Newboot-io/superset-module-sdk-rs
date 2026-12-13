@@ -7,6 +7,8 @@ into every module and gives you its four operations without re-implementing the 
 - **read a secret** by name;
 - **send telemetry** on the module's own topic;
 - **receive telemetry** from the modules your Superset links to this one;
+- **receive image frames** from the modules that forward their frames to this one;
+- **publish files** for the cluster's Azure Blob sinks, and learn whether the broker took each one;
 
 and it answers the Superset's **`reload`** command for you (the module twin changed: fetch it again).
 It also counts the module's data flow for the Newboot console: serve `metrics()` on `/metrics`
@@ -104,7 +106,8 @@ secret and how to run it.
 
 Everything is re-exported from the crate root. Errors are one enum, `Error`, with the same set as
 the TypeScript and Python SDKs: `Config` (with `UnsupportedMode` for an unsupported `mqtt.mode`),
-`Secret`, `Twin` and `Telemetry`, plus `Closed` for `connect()` after `close()`. `Error` is the
+`Secret`, `Twin` and `Telemetry`, plus `File` for a file `send_file` refuses and `Closed` for
+`connect()` after `close()`. `Error` is the
 base type (the other SDKs' `SdkError`). Messages never quote a secret's value or a file's contents.
 
 ### `ModuleClient::from_env() -> Result<ModuleClient>`
@@ -126,6 +129,9 @@ mode, not a missing field. `Error::Config` for anything else that is not what a 
 - `mqtt.ca`, `mqtt.identity`, `twin.ca`, `twin.identity` or a `secretFiles` entry is an empty path;
 - a `target` id is empty, over 200 bytes, or holds `/`, `+`, `#` or a control character;
 - a `configuration.inputs` topic is empty or holds `+`, `#` or a control character;
+- a `configuration.frameInputs` topic is not `output/frames/<tenantConfigId>/<nodeId>/<moduleId>`
+  for this module's tenant configuration with valid ids, or is the module's own frame topic
+  (a topic given twice is kept once);
 - a `configuration.secretFiles` entry does not end in `.json`;
 - the twin endpoint is not `https://`. `"twin": null` means no twin, like an absent `twin`.
 
@@ -227,6 +233,55 @@ too large for a double), a missing or invalid `variableId`, a nested `value` (an
 arrays), a `name` that is not a string, a `timestamp` that is not an integer from 0 to 2^53-1 (an
 integral number such as `1.7e12` counts). Handlers run on the connection's task: keep them short.
 
+### `on_frame(handler)`
+
+Adds `handler: Fn(&Frame)`; several handlers run in the order they were added. The SDK subscribes
+to each `configuration.frameInputs` topic at QoS 0: a frame missed under load is never resent.
+Each valid frame carries `topic`, `module_id` (the sending module), `data` (`bytes::Bytes`, cheap
+to clone), and its `content_type`, `frame_id` and `timestamp` (ms) when the sender gave them.
+Dropped: retained frames, empty frames, frames over 2 MiB, a content type that is not a plain
+`type/subtype`, a `frameId` that is not a valid id, a `timestamp` that is not 1 to 16 digits worth
+at most 2^53-1, and either one given twice. Every frame counts one `receive` and one `process`
+(a failure when it is dropped or a handler panics). Handlers run on the connection's task: hand
+inference or encoding to another task.
+
+Sending frames (`send_frame`) is not in this release.
+
+### `send_file(OutputFile) -> Result<Option<FileReceipt>>`
+
+Publishes one file on `output/files/<tenantConfigId>/<nodeId>/<moduleId>/<path>`, QoS 1, not
+retained. On a Superset, the broker uploads it as one object to the cluster's Azure Blob sinks,
+with its user properties as `mqtt_<name>` metadata; files never leave the cluster over MQTT.
+`OutputFile::new(path, data, content_type)`, plus `.with_property(name, value)`.
+
+Returns `Ok(Some(receipt))` when the file was handed to the connected client. The receipt is a
+future that resolves to a `FileOutcome`:
+
+- `Accepted`: the broker answered PUBACK success (or "no matching subscribers"). Not a proof that
+  the object is stored yet;
+- `Refused(FileRefusal)`: `NotAuthorized` (on a Superset, the cluster has no Blob sink or route
+  for this module's files), `QuotaExceeded`, `TopicNameInvalid`, `PayloadFormatInvalid` or
+  `Other`;
+- `Unacknowledged`: no answer within 30 s, or the connection dropped or the client closed first.
+  The broker may or may not have taken the file: the SDK never resends it.
+
+Dropping the receipt does not cancel the file. Returns `Ok(None)` when the client is not connected
+(nothing is queued while disconnected), when `MAX_FILES_IN_FLIGHT` (4) files still wait for the
+broker's answer, or when the local request queue is full: send again later. Either counts one
+`enqueue`, a success for `Ok(Some(_))` only.
+
+Errors, before anything is sent and without an `enqueue`: `Error::File` naming the rule:
+
+- empty data;
+- `path` not 1 to 16 `/`-separated levels, 512 bytes at most, each a valid id other than `.` and
+  `..`;
+- a content type that is not a plain `type/subtype` (the broker takes the object's extension from
+  it);
+- more than 16 properties, a name that is not 1 to 64 ASCII letters, digits or `_` starting with a
+  letter, a value that is not 1 to 1024 printable ASCII characters without leading or trailing
+  space, or a name given twice (case-insensitive), as Blob metadata requires;
+- a packet larger than 2 MiB, or than the maximum packet size the broker announced.
+
 ### `on_twin_change(handler)` and the `reload` command
 
 Adds `handler: Fn(&ModuleTwin)`; several handlers run in the order they were added. When the
@@ -248,7 +303,8 @@ them and sends no answer.
 ### Handlers that panic
 
 A panicking handler never stops the client: a telemetry handler's panic is logged as
-`telemetry handler panicked` and the next handler runs; a twin-change handler's panic answers the
+`telemetry handler panicked` (`frame handler panicked` for a frame handler) and the next handler
+runs; a twin-change handler's panic answers the
 reload `reload_failed`. The SDK logs that a handler panicked, never the panic message, which may
 quote values. Rust's default panic hook, however, prints the panic message to stderr: if your
 handlers can panic with values in the message, install a quiet hook at start, for example
@@ -330,6 +386,8 @@ the task; such a handler finishes in the background. `is_connected()` is false a
 - Secrets are read on demand and never logged. Error messages name the secret, never its value.
 - What a module may publish and read is decided by the broker's per-module access rules, which come
   from the Superset; the SDK only uses the module's own topics and its configured inputs.
+- A file's data is never logged nor shown by `Debug`; its path and properties are, so keep secrets
+  out of them.
 - Run the module as the example's Dockerfile does: non-root user `10001`, read-only root file system.
 
 ## Compatibility
