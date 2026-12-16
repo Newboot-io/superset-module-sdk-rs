@@ -1,7 +1,8 @@
 //! A minimal module: sends one reading per variable of its module twin every few seconds, logs
-//! the linked modules' inputs by name only, and serves /healthz, /readyz and /metrics on port
-//! 8080.
+//! the linked modules' inputs by name only, answers a `getStatus` command, and serves /healthz,
+//! /readyz and /metrics on port 8080.
 use axum::{http::header, http::StatusCode, routing::get, Router};
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use superset_module_sdk::{
@@ -45,6 +46,13 @@ fn send(client: &ModuleClient, twin: &Mutex<Option<ModuleTwin>>) {
     }
 }
 
+/// The answer to `getStatus`: what an operator needs, never a value or a secret.
+fn status(client: &ModuleClient, twin: &Mutex<Option<ModuleTwin>>) -> Value {
+    let twin = twin.lock().unwrap();
+    let variables = twin.as_ref().map_or(0, |twin| twin.variable_ids().count());
+    json!({"connected": client.is_connected(), "variables": variables})
+}
+
 #[tokio::main]
 async fn main() {
     let client = match ModuleClient::from_env() {
@@ -67,6 +75,11 @@ async fn main() {
     });
     let changed = twin.clone();
     client.on_twin_change(move |new: &ModuleTwin| *changed.lock().unwrap() = Some(new.clone()));
+    let (asked, known) = (client.clone(), twin.clone());
+    if let Err(error) = client.on_command("getStatus", move |_| Ok(status(&asked, &known))) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     if client.config().twin.is_some() {
         tokio::spawn(load_twin(client.clone(), twin.clone()));
     } else {

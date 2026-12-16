@@ -256,8 +256,13 @@ check(answer and answer.get("result") == {"reloaded": True}, f"broadcast reload:
 answer = reply_to(command("reload", "reload-bad-payload", "not an object"))
 check(answer and answer.get("error") == "invalid_payload", f"invalid payload: {answer}")
 
-# Commands the SDK must leave unanswered: other commands (out of scope in this release), and
-# reloads that are not addressed to this module or not on time.
+# The module's own command gets its handler's answer.
+answer = reply_to(command("getStatus", "get-status", {}))
+status = (answer or {}).get("result") or {}
+check(status.get("connected") is True and status.get("variables", 0) > 0, f"getStatus: {answer}")
+
+# Commands the SDK must leave unanswered: those the module has no handler for, and reloads that
+# are not addressed to this module or not on time.
 now = int(time.time() * 1000)
 silent = {
     "another-target": {"target": {**SCOPE, "moduleId": "other"}},
