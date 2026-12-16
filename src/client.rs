@@ -1,6 +1,8 @@
 //! [`ModuleClient`]: the module's connection to its Superset.
 use crate::command::{
-    error_answer, parse_command, reloaded, Command, INVALID_PAYLOAD, RELOAD, RELOAD_FAILED,
+    error_answer, handler_answer, parse_command, reloaded, Command, CommandError, BUSY,
+    COMMAND_FAILED, INVALID_PAYLOAD, MAX_COMMANDS_IN_FLIGHT, MAX_REPLY_BYTES, RELOAD,
+    RELOAD_FAILED, RESULT_TOO_LARGE,
 };
 use crate::config::{ModuleConfig, Mqtt, Target};
 use crate::error::{Error, Result};
@@ -9,6 +11,7 @@ use crate::flow::{self, FlowOperation};
 use crate::frames::{parse_frame, Frame};
 use crate::secrets;
 use crate::telemetry::{now_ms, parse_input, InputTelemetry, Telemetry};
+use crate::topics::valid_segment;
 use crate::twin::{fetch_twin, ModuleTwin};
 use rumqttc::v5::mqttbytes::v5::{
     Filter, Packet, PubAckReason, Publish, PublishProperties, RetainForwardRule,
@@ -17,12 +20,13 @@ use rumqttc::v5::mqttbytes::v5::{
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, Event, EventLoop, MqttOptions};
 use rumqttc::{Outgoing, TlsConfiguration, Transport};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 /// Pause before reconnecting after the connection drops or the certificates cannot be read.
@@ -37,6 +41,8 @@ const REQUEST_QUEUE: usize = 64;
 
 type TelemetryHandler = Arc<dyn Fn(&InputTelemetry) + Send + Sync>;
 type FrameHandler = Arc<dyn Fn(&Frame) + Send + Sync>;
+type CommandHandler =
+    Arc<dyn Fn(&Command) -> std::result::Result<serde_json::Value, CommandError> + Send + Sync>;
 type TwinHandler = Arc<dyn Fn(&ModuleTwin) + Send + Sync>;
 
 /// A module's client: its module twin, its secrets, its telemetry, the image frames it receives
@@ -54,6 +60,8 @@ struct Inner {
     broker_max_packet: AtomicU32,
     /// Set by `close()`: the client cannot connect again.
     closed: AtomicBool,
+    /// One permit per handler of the module's own commands that may run.
+    commands: Arc<Semaphore>,
     config: ModuleConfig,
     /// What `metrics()` renders: `receive`, `process`, `enqueue`, and the connection, which is
     /// also the readiness (`set_connected`): `/metrics` and `is_connected()` never disagree.
@@ -63,6 +71,7 @@ struct Inner {
     /// The last twin fetched, by `get_twin` or a reload: it names the variables sent.
     last_twin: Mutex<Option<ModuleTwin>>,
     mqtt: Mutex<Option<AsyncClient>>,
+    on_command: RwLock<HashMap<String, CommandHandler>>,
     on_frame: RwLock<Vec<FrameHandler>>,
     on_telemetry: RwLock<Vec<TelemetryHandler>>,
     on_twin_change: RwLock<Vec<TwinHandler>>,
@@ -87,11 +96,13 @@ impl ModuleClient {
             inner: Arc::new(Inner {
                 broker_max_packet: AtomicU32::new(0),
                 closed: AtomicBool::new(false),
+                commands: Arc::new(Semaphore::new(MAX_COMMANDS_IN_FLIGHT)),
                 config,
                 flow: flow::Flow::new(),
                 files: Mutex::new(FileTracker::default()),
                 last_twin: Mutex::new(None),
                 mqtt: Mutex::new(None),
+                on_command: RwLock::new(HashMap::new()),
                 on_frame: RwLock::new(Vec::new()),
                 on_telemetry: RwLock::new(Vec::new()),
                 on_twin_change: RwLock::new(Vec::new()),
@@ -172,6 +183,35 @@ impl ModuleClient {
             .write()
             .unwrap()
             .push(Arc::new(handler));
+    }
+
+    /// Answers the module's own command `name` with `handler`, called with the [`Command`] on a
+    /// blocking thread. Its value is the reply's `result` (`{}` for `null`); a [`CommandError`]
+    /// answers `{"error": "<code>"}`, a panic `command_failed`, a reply over 8 KiB
+    /// `result_too_large`, and a command arriving while [`MAX_COMMANDS_IN_FLIGHT`] run `busy`.
+    /// Nothing is sent once the command expired or while not connected. The Superset relays only
+    /// the commands the module's model declares. A command without a handler gets no answer.
+    ///
+    /// Errors: [`Error::Command`] for `reload`, which the SDK answers, for a name that is not one
+    /// topic level, or for a name that already has a handler.
+    pub fn on_command(
+        &self,
+        name: &str,
+        handler: impl Fn(&Command) -> std::result::Result<serde_json::Value, CommandError>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<()> {
+        if name == RELOAD || !valid_segment(name) {
+            return Err(Error::Command("the name is not valid"));
+        }
+        match self.inner.on_command.write().unwrap().entry(name.into()) {
+            Entry::Occupied(_) => Err(Error::Command("the name already has a handler")),
+            Entry::Vacant(free) => {
+                free.insert(Arc::new(handler));
+                Ok(())
+            }
+        }
     }
 
     /// Starts the MQTT connection on the current Tokio runtime and returns at once: it reads
@@ -381,9 +421,17 @@ impl Inner {
 
     /// Answers a command while connected and before it expires; otherwise nothing is sent.
     fn reply(&self, command: &Command, answer: serde_json::Value) -> bool {
-        command
-            .reply(answer, now_ms())
-            .is_some_and(|(topic, body)| self.publish(topic, body))
+        let Some((topic, mut body)) = command.reply(answer, now_ms()) else {
+            return false;
+        };
+        if body.len() > MAX_REPLY_BYTES {
+            eprintln!("command {}: reply too large", command.command);
+            match command.reply(error_answer(RESULT_TOO_LARGE), now_ms()) {
+                Some((_, short)) => body = short,
+                None => return false,
+            }
+        }
+        self.publish(topic, body)
     }
 
     /// Every telemetry handler, in order; a panicking one is reported and skipped. False when
@@ -485,6 +533,10 @@ impl Inner {
                 self.reply(&command, answer);
                 return;
             }
+            Route::Own(command) => {
+                self.run_command(command);
+                return;
+            }
             Route::Reload(command) => command,
         };
         let inner = self.clone();
@@ -500,6 +552,37 @@ impl Inner {
                 Err(error) => {
                     eprintln!("reload: {error}");
                     error_answer(RELOAD_FAILED)
+                }
+            };
+            inner.reply(&command, answer);
+        });
+    }
+
+    /// Runs the handler of a module's own command on a blocking thread, then answers. A command
+    /// without a handler gets no answer.
+    fn run_command(self: &Arc<Self>, command: Command) {
+        let handler = self
+            .on_command
+            .read()
+            .unwrap()
+            .get(&command.command)
+            .cloned();
+        let Some(handler) = handler else {
+            return;
+        };
+        let Ok(permit) = Arc::clone(&self.commands).try_acquire_owned() else {
+            self.reply(&command, error_answer(BUSY));
+            return;
+        };
+        let inner = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let name = &command.command;
+            let answer = match catch_unwind(AssertUnwindSafe(|| handler(&command))) {
+                Ok(outcome) => handler_answer(name, outcome),
+                Err(_) => {
+                    eprintln!("command {name}: handler panicked");
+                    error_answer(COMMAND_FAILED)
                 }
             };
             inner.reply(&command, answer);
@@ -551,13 +634,14 @@ impl Inner {
 enum Route {
     /// Answer a command at once.
     Answer(Command, serde_json::Value),
-    /// Drop it: not addressed here, off time, malformed, a command this release ignores, or a
-    /// linked module's stored message.
+    /// Drop it: not addressed here, off time, malformed, or a linked module's stored message.
     Ignore,
     /// A valid message from a linked module.
     Input(InputTelemetry),
     /// Drop it: a message from a linked module that breaks the payload rules.
     Invalid,
+    /// A command of the module's own: run its handler, if it has one, then answer.
+    Own(Command),
     /// Fetch the twin again, then answer.
     Reload(Command),
 }
@@ -576,8 +660,7 @@ fn route(config: &ModuleConfig, topic: &str, payload: &[u8], retain: bool, now: 
         return parse_input(topic, payload, retain).map_or(Route::Invalid, Route::Input);
     }
     match parse_command(topic, payload, retain, &config.target, now) {
-        // v0.1 answers reload only; any other command is left unanswered.
-        Some(command) if command.command != RELOAD => Route::Ignore,
+        Some(command) if command.command != RELOAD => Route::Own(command),
         Some(command) if !command.payload.is_object() => {
             Route::Answer(command, error_answer(INVALID_PAYLOAD))
         }
@@ -1086,16 +1169,31 @@ mod tests {
     }
 
     #[test]
-    fn ignores_other_commands_and_late_reloads() {
-        let config = config();
-        for name in ["getValue", "ping"] {
-            let (topic, body) = command(name, json!({"variableId": "v"}));
-            assert_eq!(
-                route(&config, &topic, &body, false, NOW),
-                Route::Ignore,
-                "{name}"
-            );
+    fn hands_over_the_modules_own_commands_whatever_their_payload() {
+        for payload in [json!({"variableId": "v"}), Value::Null, json!("text")] {
+            let (topic, body) = command("getStatus", payload.clone());
+            assert!(matches!(
+                route(&config(), &topic, &body, false, NOW),
+                Route::Own(ref command)
+                    if command.command == "getStatus" && command.payload == payload
+            ));
         }
+    }
+
+    #[test]
+    fn registers_one_handler_per_valid_name() {
+        let client = ModuleClient::new(config());
+        let register = |name: &str| client.on_command(name, |_| Ok(Value::Null));
+        for name in ["reload", "", "a/b", "a+b"] {
+            assert!(matches!(register(name), Err(Error::Command(_))), "{name}");
+        }
+        assert!(register("getStatus").is_ok());
+        assert!(matches!(register("getStatus"), Err(Error::Command(_))));
+    }
+
+    #[test]
+    fn ignores_late_and_retained_reloads() {
+        let config = config();
         let (topic, body) = command(RELOAD, json!({}));
         assert_eq!(
             route(&config, &topic, &body, false, NOW + 5_000),

@@ -24,6 +24,8 @@ pub enum Error {
     /// A file breaks the publication rules or is larger than the broker accepts; the message
     /// names the rule, never the file's contents.
     File(&'static str),
+    /// A command handler cannot be registered; the message names the rule.
+    Command(&'static str),
     /// [`connect`](crate::ModuleClient::connect) was called after
     /// [`close`](crate::ModuleClient::close): create a new client.
     Closed,
@@ -81,6 +83,7 @@ impl fmt::Display for Error {
             Self::Twin(error) => write!(f, "{error}"),
             Self::Telemetry(why) => write!(f, "telemetry: {why}"),
             Self::File(why) => write!(f, "file: {why}"),
+            Self::Command(why) => write!(f, "command: {why}"),
             Self::Closed => f.write_str("the client was closed: create a new one"),
         }
     }
@@ -123,6 +126,7 @@ mod tests {
             ),
             (Error::Telemetry("bad"), "telemetry: bad"),
             (Error::File("bad"), "file: bad"),
+            (Error::Command("bad"), "command: bad"),
             (Error::Closed, "the client was closed: create a new one"),
         ];
         for (error, shown) in cases {

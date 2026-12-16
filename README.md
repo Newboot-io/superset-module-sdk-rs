@@ -10,7 +10,8 @@ into every module and gives you its four operations without re-implementing the 
 - **receive image frames** from the modules that forward their frames to this one;
 - **publish files** for the cluster's Azure Blob sinks, and learn whether the broker took each one;
 
-and it answers the Superset's **`reload`** command for you (the module twin changed: fetch it again).
+It answers the Superset's **`reload`** command for you (the module twin changed: fetch it again), and
+your module's **own commands** (`getStatus`, custom commands) with a handler.
 It also counts the module's data flow for the Newboot console: serve `metrics()` on `/metrics`
 (see [`metrics()`](#metrics---string-and-flow)).
 
@@ -34,7 +35,7 @@ From GitHub for now (crates.io later), at the release tag:
 
 ```toml
 [dependencies]
-superset-module-sdk = { git = "https://github.com/Newboot-io/superset-module-sdk-rs", tag = "v0.2.0" }
+superset-module-sdk = { git = "https://github.com/Newboot-io/superset-module-sdk-rs", tag = "v0.3.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 ```
 
@@ -297,15 +298,51 @@ A command is answered only when it is addressed to this module (topic, reply top
 match), at most 8 KiB, not retained, issued at most 1 s in the future, valid at most 30 s and not
 expired; no answer is sent once it expired.
 
-**Other commands** (such as `getValue` or your own) are not handled in this release: the SDK ignores
-them and sends no answer.
+### `on_command(name, handler) -> Result<()>`
+
+Answers the module's own command `name` with
+`handler: Fn(&Command) -> Result<serde_json::Value, CommandError>`, called on a blocking thread with the
+`Command`: `payload` (any JSON value, `Null` when absent), `correlation_id` and `expires_at_unix_ms` (no
+reply is sent after it, so a slow handler can give up). The Superset relays only the commands the
+module's model declares (a DTDL `Command` with its delivery), so declare `name` there too. The command is
+accepted, and answered, under the same rules as `reload`:
+
+| The handler | The reply |
+| --- | --- |
+| returns a JSON value | `{"result": <value>}`, `{}` for `Null` |
+| returns `CommandError::new("<code>")`, a code of 1 to 64 ASCII letters, digits, `_` or `-` | `{"error": "<code>"}` |
+| returns a `CommandError` with any other text, a result nested more than 64 deep, or panics | `{"error": "command_failed"}` |
+| returns a result whose reply is over 8 KiB | `{"error": "result_too_large"}` |
+
+The Superset logs an error code: make codes fixed identifiers (`camera_offline`), never values. A
+handler may run more than once for one request (a retry, two pods during a rolling update), so keep
+handlers that change something idempotent. At most `MAX_COMMANDS_IN_FLIGHT` (4) handlers run at once: a
+command arriving meanwhile is answered `{"error": "busy"}` at once. A slow handler holds its slot even
+after the command expired, so keep handlers short. A command without a handler gets no answer.
+
+```rust
+use serde_json::json;
+use superset_module_sdk::{CommandError, ModuleClient};
+
+fn answer_status(client: &ModuleClient) -> superset_module_sdk::Result<()> {
+    let asked = client.clone();
+    client.on_command("getStatus", move |_command| {
+        if !asked.is_connected() {
+            return Err(CommandError::new("not_started"));
+        }
+        Ok(json!({"state": "running"}))
+    })
+}
+```
+
+Errors: `Error::Command` for `reload`, an invalid name, or a name that already has a handler.
 
 ### Handlers that panic
 
 A panicking handler never stops the client: a telemetry handler's panic is logged as
 `telemetry handler panicked` (`frame handler panicked` for a frame handler) and the next handler
 runs; a twin-change handler's panic answers the
-reload `reload_failed`. The SDK logs that a handler panicked, never the panic message, which may
+reload `reload_failed`, a command handler's `command_failed`. The SDK logs that a handler panicked, never the panic message, which may
 quote values. Rust's default panic hook, however, prints the panic message to stderr: if your
 handlers can panic with values in the message, install a quiet hook at start, for example
 
@@ -394,7 +431,7 @@ the task; such a handler finishes in the background. `is_connected()` is false a
 
 | SDK          | `mqtt.mode`  | MQTT | Rust  |
 |--------------|--------------|------|-------|
-| 0.1.x, 0.2.x | `mutual-tls` | 5    | 1.85+ |
+| 0.1.x to 0.3.x | `mutual-tls` | 5  | 1.85+ |
 
 Any other `mqtt.mode` is refused by `from_env()` with `Error::UnsupportedMode`.
 
@@ -420,8 +457,8 @@ cargo llvm-cov --package superset-module-sdk --summary-only   # coverage, needs 
 End-to-end, Docker only: builds the example module, runs it the way a Superset does (uid 10001,
 read-only root, no capabilities) against a Mosquitto broker with default-deny access rules and a
 module twin server, on an internal Docker network with a throwaway CA, then checks telemetry,
-linked inputs, health probes, flow metrics, reloads (including failing and slow twin answers) and
-silence for every command the SDK must not answer. It then runs the alarm-monitor sample the same way and checks
+linked inputs, health probes, flow metrics, reloads (including failing and slow twin answers), a
+module command's answer and silence for every command the SDK must not answer. It then runs the alarm-monitor sample the same way and checks
 its alarms. Everything it creates is labelled and removed on exit.
 
 ```sh

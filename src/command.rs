@@ -16,7 +16,73 @@ pub const RELOAD: &str = "reload";
 pub const RELOAD_FAILED: &str = "reload_failed";
 /// The short error code for a payload that is not an object.
 pub const INVALID_PAYLOAD: &str = "invalid_payload";
+/// The short error code of a command whose handler panicked or gave no usable answer.
+pub const COMMAND_FAILED: &str = "command_failed";
+/// The short error code of a command whose reply is over [`MAX_REPLY_BYTES`].
+pub const RESULT_TOO_LARGE: &str = "result_too_large";
+/// The short error code of a command that arrives while [`MAX_COMMANDS_IN_FLIGHT`] run.
+pub const BUSY: &str = "busy";
+/// The largest reply to a module's own command, in bytes: the same as a command's.
+pub const MAX_REPLY_BYTES: usize = MAX_COMMAND_BYTES;
+/// How many handlers of the module's own commands run at once.
+pub const MAX_COMMANDS_IN_FLIGHT: usize = 4;
+/// How deeply arrays and objects may be nested in a result.
+pub const MAX_RESULT_DEPTH: usize = 64;
+const MAX_CODE_BYTES: usize = 64;
 const DELIVERIES: [&str; 2] = ["broadcast", "unicast"];
+
+/// Why a command handler has no result: a short code, 1 to 64 ASCII letters, digits, `_` or `-`,
+/// answered as `{"error": "<code>"}`. Any other text answers [`COMMAND_FAILED`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandError(String);
+
+impl CommandError {
+    /// An error answer with this code.
+    pub fn new(code: impl Into<String>) -> Self {
+        Self(code.into())
+    }
+
+    fn code(&self) -> Option<&str> {
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+        let valid = (1..=MAX_CODE_BYTES).contains(&self.0.len()) && self.0.bytes().all(plain);
+        valid.then_some(self.0.as_str())
+    }
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code().unwrap_or(COMMAND_FAILED))
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+/// The answer a handler's outcome gives: its result, `{}` for `null`, or its error code.
+pub(crate) fn handler_answer(name: &str, outcome: Result<Value, CommandError>) -> Value {
+    match outcome {
+        Ok(Value::Null) => json!({"result": {}}),
+        Ok(result) if nested_within(&result, MAX_RESULT_DEPTH) => json!({"result": result}),
+        Ok(_) => {
+            eprintln!("command {name}: its result is nested too deeply");
+            error_answer(COMMAND_FAILED)
+        }
+        Err(error) => {
+            if error.code().is_none() {
+                eprintln!("command {name}: its error holds no valid code");
+            }
+            error_answer(&error.to_string())
+        }
+    }
+}
+
+fn nested_within(value: &Value, depth: usize) -> bool {
+    let inner = |value| depth > 0 && nested_within(value, depth - 1);
+    match value {
+        Value::Array(items) => depth > 0 && items.iter().all(inner),
+        Value::Object(fields) => depth > 0 && fields.values().all(inner),
+        _ => true,
+    }
+}
 
 /// A command addressed to this module.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -200,6 +266,36 @@ mod tests {
         for junk in ["5", "[1]", "null", "not json", "\"text\"", ""] {
             assert!(parse_command(&topic, junk.as_bytes(), false, &target(), NOW).is_none());
         }
+    }
+
+    #[test]
+    fn answers_what_the_handler_returned() {
+        let answer = |outcome| handler_answer("getStatus", outcome);
+        assert_eq!(
+            answer(Ok(json!({"lastError": null, "running": true}))),
+            json!({"result": {"lastError": null, "running": true}})
+        );
+        assert_eq!(answer(Ok(json!(0))), json!({"result": 0}));
+        assert_eq!(answer(Ok(Value::Null)), json!({"result": {}}));
+        let longest = "x".repeat(MAX_CODE_BYTES);
+        for code in ["camera_offline", "camera-offline", "A1", &longest] {
+            assert_eq!(answer(Err(CommandError::new(code))), json!({"error": code}));
+        }
+        for text in ["", "has space", "a/b", "é", &"x".repeat(MAX_CODE_BYTES + 1)] {
+            assert_eq!(
+                answer(Err(CommandError::new(text))),
+                json!({"error": COMMAND_FAILED}),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounds_the_depth_of_a_result() {
+        let nested = |depth| (0..depth).fold(json!(1), |value, _| json!([value]));
+        let answer = |depth| handler_answer("get", Ok(nested(depth)));
+        assert!(answer(MAX_RESULT_DEPTH).get("result").is_some());
+        assert_eq!(answer(MAX_RESULT_DEPTH + 1), error_answer(COMMAND_FAILED));
     }
 
     #[test]

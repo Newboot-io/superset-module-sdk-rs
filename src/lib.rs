@@ -25,8 +25,8 @@
 //!
 //! The README's quick start is a complete module and is compiled with the doc tests.
 //!
-//! The SDK answers the Superset's `reload` command itself; other commands are left unanswered
-//! in this release.
+//! The SDK answers the Superset's `reload` command itself; a module answers its own commands with
+//! [`ModuleClient::on_command`].
 //!
 //! [`ModuleClient::metrics`] renders the module's [flow observations](flow) for the Newboot
 //! console: serve it on `GET /metrics` (port 8080) with [`METRICS_CONTENT_TYPE`].
@@ -46,6 +46,7 @@ pub mod topics;
 pub mod twin;
 
 pub use client::{ModuleClient, MAX_PACKET_BYTES, RECONNECT_AFTER};
+pub use command::{Command, CommandError, MAX_COMMANDS_IN_FLIGHT};
 pub use config::ModuleConfig;
 pub use error::{Error, Result, SecretError, TwinError};
 pub use files::{FileOutcome, FileReceipt, FileRefusal, OutputFile, MAX_FILES_IN_FLIGHT};
