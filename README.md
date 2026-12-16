@@ -35,7 +35,7 @@ From GitHub for now (crates.io later), at the release tag:
 
 ```toml
 [dependencies]
-superset-module-sdk = { git = "https://github.com/Newboot-io/superset-module-sdk-rs", tag = "v0.2.0" }
+superset-module-sdk = { git = "https://github.com/Newboot-io/superset-module-sdk-rs", tag = "v0.3.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 ```
 
