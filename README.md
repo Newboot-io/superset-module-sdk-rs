@@ -8,6 +8,7 @@ into every module and gives you its four operations without re-implementing the 
 - **send telemetry** on the module's own topic;
 - **receive telemetry** from the modules your Superset links to this one;
 - **receive image frames** from the modules that forward their frames to this one;
+- **send image frames** to the modules your Superset forwards this one's frames to;
 - **publish files** for the cluster's Azure Blob sinks, and learn whether the broker took each one;
 
 It answers the Superset's **`reload`** command for you (the module twin changed: fetch it again), and
@@ -35,7 +36,7 @@ From GitHub for now (crates.io later), at the release tag:
 
 ```toml
 [dependencies]
-superset-module-sdk = { git = "https://github.com/Newboot-io/superset-module-sdk-rs", tag = "v0.3.0" }
+superset-module-sdk = { git = "https://github.com/Newboot-io/superset-module-sdk-rs", tag = "v0.4.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 ```
 
@@ -107,9 +108,10 @@ secret and how to run it.
 
 Everything is re-exported from the crate root. Errors are one enum, `Error`, with the same set as
 the TypeScript and Python SDKs: `Config` (with `UnsupportedMode` for an unsupported `mqtt.mode`),
-`Secret`, `Twin` and `Telemetry`, plus `File` for a file `send_file` refuses and `Closed` for
-`connect()` after `close()`. `Error` is the
-base type (the other SDKs' `SdkError`). Messages never quote a secret's value or a file's contents.
+`Secret`, `Twin` and `Telemetry`, plus `File` for a file `send_file` refuses, `Frame` for a frame
+`send_frame` refuses and `Closed` for `connect()` after `close()`. `Error` is the
+base type (the other SDKs' `SdkError`). Messages never quote a secret's value or a file's or frame's
+contents.
 
 ### `ModuleClient::from_env() -> Result<ModuleClient>`
 
@@ -246,7 +248,28 @@ at most 2^53-1, and either one given twice. Every frame counts one `receive` and
 (a failure when it is dropped or a handler panics). Handlers run on the connection's task: hand
 inference or encoding to another task.
 
-Sending frames (`send_frame`) is not in this release.
+### `send_frame(OutputFrame) -> Result<bool>`
+
+Publishes one image frame on `output/frames/<tenantConfigId>/<nodeId>/<moduleId>`, QoS 0, not
+retained, for the modules your Superset forwards this module's frames to (their
+`configuration.frameInputs`); frames never leave the cluster.
+`OutputFrame::new(data, content_type)`, plus `.with_frame_id(id)` and `.with_timestamp(ms)`. The
+content type travels as the MQTT v5 content type; `frameId` (when set) and `timestamp` (the capture
+time in epoch ms, now when unset) as user properties, which is what `on_frame` reads.
+
+Returns `Ok(true)` when the frame was handed to the connected client. Returns `Ok(false)`, and the
+frame is dropped, when the client is not connected (nothing is queued while disconnected), when
+`MAX_FRAMES_IN_FLIGHT` (2) frames are not yet written to the connection (a stalled connection
+never piles frames up in memory), or when the local request queue is full: send the next one.
+Either counts one `enqueue`, a success for `Ok(true)` only.
+
+Errors, before anything is sent and without an `enqueue`: `Error::Frame` naming the rule:
+
+- empty data;
+- a content type that is not a plain `type/subtype`;
+- a `frameId` that is not a valid id;
+- a `timestamp` above 2^53-1 ms;
+- a packet (topic, properties and data) larger than 2 MiB, or than the broker announced.
 
 ### `send_file(OutputFile) -> Result<Option<FileReceipt>>`
 
@@ -379,9 +402,9 @@ other label is ever added. The client records:
 
 | Operation | Counted once per                                                               |
 |-----------|--------------------------------------------------------------------------------|
-| `receive` | message from a linked module (not a stored message, never a command or reload) |
+| `receive` | message or frame from a linked module (not a stored one, never a command)      |
 | `process` | such message: a success when valid and no handler panicked, else an error      |
-| `enqueue` | `send_telemetry` returning `Ok`: `Ok(true)` a success, `Ok(false)` an error    |
+| `enqueue` | `send_telemetry` or `send_frame` returning `Ok` (`Ok(true)` a success, `Ok(false)` an error), `send_file` returning `Ok` (`Some` a success) |
 | `acquire` | never by the SDK: record it on `flow()` when the module reads its machine      |
 
 An `enqueue` success means the local MQTT client took the reading, not that the broker or the
@@ -431,7 +454,7 @@ the task; such a handler finishes in the background. `is_connected()` is false a
 
 | SDK          | `mqtt.mode`  | MQTT | Rust  |
 |--------------|--------------|------|-------|
-| 0.1.x to 0.3.x | `mutual-tls` | 5  | 1.85+ |
+| 0.1.x to 0.4.x | `mutual-tls` | 5  | 1.85+ |
 
 Any other `mqtt.mode` is refused by `from_env()` with `Error::UnsupportedMode`.
 

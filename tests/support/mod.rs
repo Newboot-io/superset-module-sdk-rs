@@ -360,10 +360,19 @@ fn read_string(body: &[u8], at: &mut usize) -> String {
 
 /// Decodes a QoS 1 PUBLISH body: topic, packet id, properties, payload.
 pub fn decode_qos1_publish(header: u8, body: &[u8]) -> ClientPublish {
+    assert_eq!(header & 0x06, 0x02, "a QoS 1 PUBLISH");
+    decode_publish(header, body)
+}
+
+/// A PUBLISH the client sent, at any QoS, decoded; `pkid` is 0 at QoS 0.
+pub fn decode_publish(header: u8, body: &[u8]) -> ClientPublish {
     let mut at = 0;
     let topic = read_string(body, &mut at);
-    let pkid = u16::from_be_bytes([body[at], body[at + 1]]);
-    at += 2;
+    let mut pkid = 0;
+    if header & 0x06 != 0 {
+        pkid = u16::from_be_bytes([body[at], body[at + 1]]);
+        at += 2;
+    }
     let (length, used) = varint(&body[at..]);
     at += used;
     let end = at + length;
