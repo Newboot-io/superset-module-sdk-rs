@@ -51,7 +51,7 @@ pub use config::ModuleConfig;
 pub use error::{Error, Result, SecretError, TwinError};
 pub use files::{FileOutcome, FileReceipt, FileRefusal, OutputFile, MAX_FILES_IN_FLIGHT};
 pub use flow::{Flow, FlowOperation, METRICS_CONTENT_TYPE};
-pub use frames::Frame;
+pub use frames::{Frame, OutputFrame, MAX_FRAMES_IN_FLIGHT};
 pub use telemetry::{InputTelemetry, Telemetry};
 pub use twin::ModuleTwin;
 

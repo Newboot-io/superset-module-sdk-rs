@@ -1,8 +1,8 @@
 //! The one error type of the SDK.
 use std::fmt;
 
-/// Why an operation failed, the base error of the SDK: a config, secret, twin, telemetry or file
-/// error, or use after close. Messages never quote a secret's value or a file's contents.
+/// Why an operation failed, the base error of the SDK: a config, secret, twin, telemetry, file or
+/// frame error, or use after close. Messages never quote a secret's value or a file's or frame's contents.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -24,6 +24,9 @@ pub enum Error {
     /// A file breaks the publication rules or is larger than the broker accepts; the message
     /// names the rule, never the file's contents.
     File(&'static str),
+    /// A frame breaks the publication rules or is larger than the broker accepts; the message
+    /// names the rule, never the frame's contents.
+    Frame(&'static str),
     /// A command handler cannot be registered; the message names the rule.
     Command(&'static str),
     /// [`connect`](crate::ModuleClient::connect) was called after
@@ -83,6 +86,7 @@ impl fmt::Display for Error {
             Self::Twin(error) => write!(f, "{error}"),
             Self::Telemetry(why) => write!(f, "telemetry: {why}"),
             Self::File(why) => write!(f, "file: {why}"),
+            Self::Frame(why) => write!(f, "frame: {why}"),
             Self::Command(why) => write!(f, "command: {why}"),
             Self::Closed => f.write_str("the client was closed: create a new one"),
         }
@@ -126,6 +130,7 @@ mod tests {
             ),
             (Error::Telemetry("bad"), "telemetry: bad"),
             (Error::File("bad"), "file: bad"),
+            (Error::Frame("bad"), "frame: bad"),
             (Error::Command("bad"), "command: bad"),
             (Error::Closed, "the client was closed: create a new one"),
         ];

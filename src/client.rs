@@ -8,7 +8,7 @@ use crate::config::{ModuleConfig, Mqtt, Target};
 use crate::error::{Error, Result};
 use crate::files::{self, FileOutcome, FileReceipt, OutputFile, MAX_FILES_IN_FLIGHT};
 use crate::flow::{self, FlowOperation};
-use crate::frames::{parse_frame, Frame};
+use crate::frames::{self, parse_frame, Frame, OutputFrame, MAX_FRAMES_IN_FLIGHT};
 use crate::secrets;
 use crate::telemetry::{now_ms, parse_input, InputTelemetry, Telemetry};
 use crate::topics::valid_segment;
@@ -46,7 +46,7 @@ type CommandHandler =
 type TwinHandler = Arc<dyn Fn(&ModuleTwin) + Send + Sync>;
 
 /// A module's client: its module twin, its secrets, its telemetry, the image frames it receives
-/// and the files it publishes, over MQTT.
+/// and sends, and the files it publishes, over MQTT.
 ///
 /// Cheap to clone; every clone shares one connection.
 #[derive(Clone)]
@@ -75,6 +75,9 @@ struct Inner {
     on_frame: RwLock<Vec<FrameHandler>>,
     on_telemetry: RwLock<Vec<TelemetryHandler>>,
     on_twin_change: RwLock<Vec<TwinHandler>>,
+    /// The QoS 0 messages handed to the MQTT client and not yet written: what bounds the frames
+    /// in flight.
+    qos0: Mutex<Qos0Tracker>,
     reloading: tokio::sync::Mutex<()>,
     task: Mutex<Option<JoinHandle<()>>>,
     /// Wakes the connection's task from a pause when the client closes.
@@ -106,6 +109,7 @@ impl ModuleClient {
                 on_frame: RwLock::new(Vec::new()),
                 on_telemetry: RwLock::new(Vec::new()),
                 on_twin_change: RwLock::new(Vec::new()),
+                qos0: Mutex::new(Qos0Tracker::default()),
                 reloading: tokio::sync::Mutex::new(()),
                 task: Mutex::new(None),
                 wake: Notify::new(),
@@ -296,14 +300,54 @@ impl ModuleClient {
         Ok(receipt)
     }
 
+    /// Publishes one image frame on `output/frames/<tenant>/<node>/<module>`, QoS 0, not
+    /// retained, for the modules the Superset forwards this module's frames to. Its content type
+    /// travels as the MQTT v5 content type, its `frameId` and `timestamp` (now when unset) as user
+    /// properties. Frames never leave the cluster.
+    ///
+    /// Returns `Ok(true)` when the frame was handed to the connected client, `Ok(false)` when the
+    /// client is not connected (nothing is queued while disconnected), when
+    /// [`MAX_FRAMES_IN_FLIGHT`] frames are not yet written to the connection (a stalled
+    /// connection never piles frames up in memory), or when the client's local request queue is
+    /// full: the frame is dropped. Either is one `enqueue` in [`metrics`](Self::metrics), a
+    /// success for `Ok(true)` only.
+    ///
+    /// Errors: [`Error::Frame`] naming the rule the frame breaks (see [`OutputFrame`]), or a frame
+    /// whose packet is larger than 2 MiB or than the broker's announced maximum. No `enqueue` is
+    /// recorded.
+    pub fn send_frame(&self, frame: OutputFrame) -> Result<bool> {
+        if let Some(why) = frame.invalid() {
+            return Err(Error::Frame(why));
+        }
+        let topic = self.inner.config.target.frame_topic();
+        let user_properties = frame.user_properties();
+        let bytes = frames::packet_bytes(
+            &topic,
+            &frame.content_type,
+            &user_properties,
+            frame.data.len(),
+        );
+        if bytes > self.inner.max_outgoing_packet() {
+            return Err(Error::Frame("frame is larger than the broker accepts"));
+        }
+        let properties = PublishProperties {
+            content_type: Some(frame.content_type),
+            user_properties,
+            ..PublishProperties::default()
+        };
+        let sent = self.inner.publish_frame(topic, frame.data, properties);
+        self.inner.flow.record(FlowOperation::Enqueue, sent);
+        Ok(sent)
+    }
+
     /// The module's flow observations in the Prometheus text format, for the Newboot console's
     /// data-flow view: serve them on `GET /metrics` (port 8080) with
     /// [`METRICS_CONTENT_TYPE`](crate::METRICS_CONTENT_TYPE). These are the 17 series of the
     /// common module flow contract: the MQTT connection (`-1` until first observed), and per
     /// operation its success and error counts and its last success and last error. The client
     /// records `receive` (a message from a linked module or a frame), `process` (it was decoded and every
-    /// handler returned, or not), `enqueue` ([`send_telemetry`](Self::send_telemetry) and
-    /// [`send_file`](Self::send_file)) and the connection; commands and reloads are not counted. Counters restart from zero with the
+    /// handler returned, or not), `enqueue` ([`send_telemetry`](Self::send_telemetry),
+    /// [`send_file`](Self::send_file) and [`send_frame`](Self::send_frame)) and the connection; commands and reloads are not counted. Counters restart from zero with the
     /// process.
     pub fn metrics(&self) -> String {
         self.inner.flow.render()
@@ -325,6 +369,7 @@ impl ModuleClient {
             let _ = client.try_disconnect();
         }
         self.inner.files.lock().unwrap().clear();
+        self.inner.qos0.lock().unwrap().clear();
         let task = self.inner.task.lock().unwrap().take();
         if let Some(mut task) = task {
             if tokio::time::timeout(CLOSE_WITHIN, &mut task).await.is_err() {
@@ -371,15 +416,43 @@ impl Inner {
     /// Hands a message to the client only while connected and subscribed: nothing is queued
     /// for later. False when not connected or the client's queue is full.
     fn publish(&self, topic: String, payload: String) -> bool {
+        let mut qos0 = self.qos0.lock().unwrap();
         if !self.flow.is_connected() {
             return false;
         }
-        let client = self.mqtt.lock().unwrap();
-        client.as_ref().is_some_and(|client| {
+        let handed = self.mqtt.lock().unwrap().as_ref().is_some_and(|client| {
             client
                 .try_publish(topic, QoS::AtMostOnce, false, payload)
                 .is_ok()
-        })
+        });
+        if handed {
+            qos0.handed(false);
+        }
+        handed
+    }
+
+    /// Hands a frame to the client at QoS 0, while connected and under [`MAX_FRAMES_IN_FLIGHT`].
+    /// The tracker stays locked until the frame is recorded, so its order is the order the
+    /// client writes the QoS 0 messages in.
+    fn publish_frame(
+        &self,
+        topic: String,
+        data: bytes::Bytes,
+        properties: PublishProperties,
+    ) -> bool {
+        let mut qos0 = self.qos0.lock().unwrap();
+        if !self.flow.is_connected() || qos0.frames >= MAX_FRAMES_IN_FLIGHT {
+            return false;
+        }
+        let handed = self.mqtt.lock().unwrap().as_ref().is_some_and(|client| {
+            client
+                .try_publish_with_properties(topic, QoS::AtMostOnce, false, data, properties)
+                .is_ok()
+        });
+        if handed {
+            qos0.handed(true);
+        }
+        handed
     }
 
     /// What a packet may weigh: 2 MiB, or less when the broker announced less.
@@ -724,6 +797,7 @@ fn handle(inner: &Arc<Inner>, event: Event) -> Flow {
         Event::Incoming(Packet::ConnAck(ack)) => {
             if !ack.session_present {
                 inner.files.lock().unwrap().clear();
+                inner.qos0.lock().unwrap().clear();
             }
             let announced = ack
                 .properties
@@ -732,6 +806,7 @@ fn handle(inner: &Arc<Inner>, event: Event) -> Flow {
             inner.broker_max_packet.store(announced, Ordering::Release);
             inner.subscribe();
         }
+        Event::Outgoing(Outgoing::Publish(0)) => inner.qos0.lock().unwrap().written(),
         Event::Outgoing(Outgoing::Publish(pkid)) => inner.files.lock().unwrap().written(pkid),
         Event::Incoming(Packet::PubAck(ack)) => inner
             .files
@@ -802,6 +877,34 @@ impl FileTracker {
     fn clear(&mut self) {
         self.unwritten.clear();
         self.written.clear();
+    }
+}
+
+/// The QoS 0 messages handed to the MQTT client and not yet written, in the order handed: true
+/// for a frame. The client writes its requests in the order it was handed them, each with one
+/// outgoing PUBLISH event, packet id 0 at QoS 0, so the oldest entry is the one just written.
+/// Telemetry and command replies are tracked only to keep that order.
+#[derive(Default)]
+struct Qos0Tracker {
+    order: VecDeque<bool>,
+    frames: usize,
+}
+
+impl Qos0Tracker {
+    fn handed(&mut self, frame: bool) {
+        self.order.push_back(frame);
+        self.frames += usize::from(frame);
+    }
+
+    fn written(&mut self) {
+        if self.order.pop_front() == Some(true) {
+            self.frames -= 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.frames = 0;
     }
 }
 
